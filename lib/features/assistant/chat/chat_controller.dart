@@ -1,0 +1,676 @@
+import '../brain/offline_language.dart';
+
+import 'dart:async';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart' show DateUtils, Icons;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/localization/app_strings.dart';
+import '../../../core/models/focus_goal.dart';
+import '../../../core/models/study.dart';
+import '../../../core/providers/goal_planner_providers.dart';
+import '../../../core/providers/study_providers.dart';
+import '../assistant_memory.dart';
+import '../brain/assistant_brain.dart';
+import '../brain/assistant_models.dart';
+import '../brain/study_snapshot.dart';
+import '../brain/offline_tutor.dart';
+import '../brain/reminders.dart';
+import '../brain/timetable.dart';
+import '../nudges/pip_nudges.dart';
+
+enum ChatStatus { idle, thinking, typing }
+
+/// Where the chat wants to send the user next, once it has spoken.
+enum ChatDestination { focus, shield }
+
+/// One line in the conversation.
+@immutable
+class ChatEntry {
+  const ChatEntry({
+    required this.id,
+    required this.fromPip,
+    this.copy,
+    this.text,
+    this.card,
+    this.at,
+  });
+
+  final int id;
+  final bool fromPip;
+  final Copy? copy;
+
+  /// What the user typed, shown exactly as typed.
+  final String? text;
+  final ChatCard? card;
+
+  /// When the line was added, so only new lines animate in.
+  final DateTime? at;
+}
+
+@immutable
+class ChatState {
+  const ChatState({
+    this.entries = const [],
+    this.status = ChatStatus.idle,
+    this.step,
+    this.trail = const [],
+    this.suggestions = const [],
+    this.lastActive,
+    this.goTo,
+    this.savedPlans = const {},
+  });
+
+  final List<ChatEntry> entries;
+  final ChatStatus status;
+
+  /// What Pip is working out, while it thinks.
+  final Copy? step;
+
+  /// The steps already done in this think, oldest first.
+  final List<Copy> trail;
+  final List<Suggestion> suggestions;
+  final DateTime? lastActive;
+  final ChatDestination? goTo;
+
+  /// Plan cards already saved as today's goal, by entry id.
+  final Set<int> savedPlans;
+
+  bool get busy => status != ChatStatus.idle;
+
+  ChatState copyWith({
+    List<ChatEntry>? entries,
+    ChatStatus? status,
+    Copy? step,
+    bool clearStep = false,
+    List<Copy>? trail,
+    List<Suggestion>? suggestions,
+    DateTime? lastActive,
+    ChatDestination? goTo,
+    bool clearGoTo = false,
+    Set<int>? savedPlans,
+  }) => ChatState(
+    entries: entries ?? this.entries,
+    status: status ?? this.status,
+    step: clearStep ? null : (step ?? this.step),
+    trail: clearStep ? const [] : (trail ?? this.trail),
+    suggestions: suggestions ?? this.suggestions,
+    lastActive: lastActive ?? this.lastActive,
+    goTo: clearGoTo ? null : (goTo ?? this.goTo),
+    savedPlans: savedPlans ?? this.savedPlans,
+  );
+}
+
+/// The conversation with Pip, kept for as long as the app runs.
+///
+/// Replies arrive the way a person types them: a short think for anything
+/// that reads the user's data, then each line after a pause sized to its
+/// length. A newer request cancels an older one mid-reply, so two answers
+/// never interleave.
+class ChatController extends Notifier<ChatState> {
+  static const brain = AssistantBrain();
+
+  int _ids = 0;
+  int _generation = 0;
+  int _turn = 0;
+  OfflineContext? _offlineContext;
+
+  /// Whether the user asked for exam reminders before Pip knew the date.
+  bool _pendingExamReminder = false;
+
+  /// A reminder the user named before saying when it is.
+  ReminderRequest? _pendingReminder;
+
+  /// Shorter pauses when the system asks for less motion.
+  bool fast = false;
+
+  @override
+  ChatState build() {
+    // A reset (another account, or deletion) rebuilds this same instance.
+    // Whatever was still on its way belongs to the old conversation: moving
+    // the generation on stops it, and the half-asked questions go with it.
+    _generation++;
+    _pendingExamReminder = false;
+    _pendingReminder = null;
+    _offlineContext = null;
+    return const ChatState();
+  }
+
+  /// Called when the chat screen opens, with the request that opened it.
+  Future<void> open({AssistantAction? action}) async {
+    if (action != null) return run(action);
+    final last = state.lastActive;
+    final stale =
+        last == null ||
+        DateTime.now().difference(last) > const Duration(minutes: 20);
+    if (state.entries.isEmpty || stale) {
+      final introduced = ref.read(assistantMemoryProvider).introduced;
+      await run(AssistantAction(introduced ? Act.greet : Act.intro));
+    }
+  }
+
+  Future<void> send(String text) async {
+    final said = text.trim();
+    final message = brain.parseMessage(said);
+    _add(ChatEntry(id: _ids++, fromPip: false, text: said));
+    if (message.actions.length == 1 && message.skipped == 0) {
+      return run(_withFollowUp(message.actions.single));
+    }
+    // One generation owns the entire turn. A new send, chip, clear or account
+    // reset cancels all remaining parts, not just the current answer.
+    final generation = ++_generation;
+    state = state.copyWith(suggestions: const [], clearGoTo: true);
+    final suggestions = <Suggestion>[];
+    for (final (index, action) in message.actions.indexed) {
+      if (generation != _generation) return;
+      final request = _withFollowUp(action);
+      final confirmation = brain.compoundConfirmation(request);
+      if (confirmation != null) {
+        _offlineContext = null;
+        await say(confirmation, generation: generation);
+      } else {
+        await _reply(request, generation);
+      }
+      if (generation != _generation) return;
+      // Keep independent earlier suggestions beside their answer. Contextual
+      // quiz/lesson chips belong only to the last active tutoring context.
+      suggestions
+        ..clear()
+        ..addAll(state.suggestions);
+      final independent = suggestions
+          .where(
+            (chip) => !OfflineTutor.isFollowUp(
+              chip.action.said ?? '',
+              _offlineContext,
+              DateTime.now(),
+            ),
+          )
+          .toList();
+      if (index < message.actions.length - 1 && independent.isNotEmpty) {
+        await say(
+          AssistantReply([Say.card(ActionCard(independent))]),
+          generation: generation,
+        );
+      }
+    }
+    if (generation != _generation) return;
+    if (message.skipped > 0) {
+      await say(
+        AssistantReply([
+          Say(
+            Copy(
+              'I answered the first four parts. Please send the rest in another message.',
+            ),
+          ),
+        ], suggestions: suggestions),
+        generation: generation,
+      );
+    }
+  }
+
+  AssistantAction _withFollowUp(AssistantAction action) =>
+      OfflineTutor.isFollowUp(
+        action.said ?? '',
+        _offlineContext,
+        DateTime.now(),
+      )
+      ? AssistantAction(Act.coach, said: action.said)
+      : action;
+
+  static ui.Locale _locale() =>
+      AppStrings.resolve(ui.PlatformDispatcher.instance.locales);
+
+  Future<void> choose(Suggestion suggestion) async {
+    _add(ChatEntry(id: _ids++, fromPip: false, copy: suggestion.label));
+    await run(suggestion.action);
+  }
+
+  /// Answers [action]: does what it asks that needs no screen, then replies.
+  Future<void> run(AssistantAction action) async {
+    final generation = ++_generation;
+    if (action.act != Act.coach) _offlineContext = null;
+    state = state.copyWith(suggestions: const []);
+    final memory = ref.read(assistantMemoryProvider.notifier);
+    switch (action.act) {
+      case Act.examPick:
+        final id = action.arg;
+        if (id != null) await memory.setExam(id);
+      case Act.goalSet:
+        final minutes = action.value;
+        if (minutes != null) await _saveGoal(minutes);
+      case Act.intro:
+        await memory.markIntroduced();
+      case Act.reminder:
+        return _setReminder(
+          ReminderRequest.parse(
+            OfflineLanguage.understand(action.said ?? ''),
+            DateTime.now(),
+          ),
+          generation,
+        );
+      case Act.reminderOff:
+        final request = ReminderRequest.parse(
+          OfflineLanguage.understand(action.said ?? ''),
+          DateTime.now(),
+        );
+        final match = _matchReminder(action.arg, request);
+        if (match != null) {
+          await memory.removeReminder(match.id);
+          _syncReminders();
+          return say(
+            AssistantReply([
+              Say(
+                Copy('Removed the reminder for {0}.', [Copy.raw(match.title)]),
+              ),
+            ]),
+            generation: generation,
+          );
+        }
+      case Act.timetable when action.arg == 'today':
+        final saved = ref.read(assistantMemoryProvider).timetable;
+        if (saved != null) return useTimetableToday(saved);
+      case Act.timetableOff:
+        await memory.setTimetable(null);
+        _syncReminders();
+      case Act.examReminderOff:
+        _pendingExamReminder = false;
+        await memory.setExamReminders(false);
+        _syncReminders();
+      case Act.examReminder:
+        final named = action.arg;
+        if (named != null) await memory.setExam(named);
+        final snapshot = StudySnapshot.capture(ref.read);
+        final dated =
+            (snapshot.daysToExam ?? -1) >= 0 && snapshot.memory.examId != null;
+        _pendingExamReminder = !dated;
+        if (dated) {
+          await memory.setExamReminders(true);
+          final allowed = await _allowNotifications();
+          _syncReminders();
+          if (generation != _generation) return;
+          return _reply(
+            AssistantAction(Act.examReminder, value: allowed ? 1 : 0),
+            generation,
+          );
+        }
+      default:
+        break;
+    }
+
+    await _reply(action, generation);
+  }
+
+  /// Thinks, reads the user's data and answers [action].
+  Future<void> _reply(AssistantAction action, int generation) async {
+    if (action.act != Act.coach) _offlineContext = null;
+    final steps = brain.thinkingFor(action.act);
+    for (final (index, step) in steps.indexed) {
+      if (generation != _generation) return;
+      state = state.copyWith(
+        status: ChatStatus.thinking,
+        step: step,
+        trail: steps.sublist(0, index),
+      );
+      await _pause(fast ? 120 : 620);
+    }
+    if (steps.isEmpty) {
+      state = state.copyWith(status: ChatStatus.typing, clearStep: true);
+      await _pause(fast ? 60 : 260);
+    }
+
+    final snapshot = await StudySnapshot.gather(ref.read);
+    if (generation != _generation) return;
+
+    var request = action;
+    if (action.act == Act.focusNow && !snapshot.timerRunning) {
+      final subject = action.arg ?? brain.subjectForNow(snapshot);
+      _startTimer(subject);
+      request = AssistantAction(Act.focusNow, arg: subject);
+    }
+    final AssistantReply reply;
+    if (request.act == Act.coach) {
+      final response = OfflineTutor.converse(
+        request.said ?? '',
+        snapshot,
+        context: _offlineContext,
+      );
+      _offlineContext = response.context;
+      reply = response.reply;
+    } else {
+      _offlineContext = null;
+      reply = brain.respond(request, snapshot, turn: _turn++);
+    }
+    await say(reply, generation: generation);
+    if (action.act == Act.focusNow && generation == _generation) {
+      state = state.copyWith(goTo: ChatDestination.focus);
+    }
+  }
+
+  /// Types out [reply] line by line.
+  Future<void> say(AssistantReply reply, {int? generation}) async {
+    final current = generation ?? ++_generation;
+    for (final item in reply.says) {
+      if (current != _generation) return;
+      state = state.copyWith(status: ChatStatus.typing, clearStep: true);
+      await _pause(_typingMs(item));
+      if (current != _generation) return;
+      _add(
+        ChatEntry(
+          id: _ids++,
+          fromPip: true,
+          copy: item.copy,
+          card: item.card,
+          at: DateTime.now(),
+        ),
+      );
+      // Let the line finish writing itself in before the next one starts.
+      await _pause(fast ? 30 : 140 + _writeInMs(item));
+    }
+    if (current != _generation) return;
+    state = state.copyWith(
+      status: ChatStatus.idle,
+      clearStep: true,
+      suggestions: reply.suggestions,
+    );
+  }
+
+  /// Starts a focus block on [subjectId] from a plan card.
+  Future<void> startBlock(String? subjectId) async {
+    final snapshot = StudySnapshot.capture(ref.read);
+    if (!snapshot.timerRunning) _startTimer(subjectId);
+    await say(
+      brain.respond(AssistantAction(Act.focusNow, arg: subjectId), snapshot),
+    );
+    state = state.copyWith(goTo: ChatDestination.focus);
+  }
+
+  /// Saves [plan] as today's goal, counting what is already done today.
+  Future<void> savePlan(int entryId, PlanCard plan) async {
+    final allocation = <String, int>{};
+    for (final entry in plan.todayBySubject.entries) {
+      if (entry.key.isEmpty) continue;
+      allocation.update(
+        entry.key,
+        (v) => v + entry.value,
+        ifAbsent: () => entry.value,
+      );
+    }
+    for (final block in plan.blocks) {
+      allocation.update(
+        block.subjectId,
+        (v) => v + block.minutes,
+        ifAbsent: () => block.minutes,
+      );
+    }
+    final untagged = plan.todayBySubject[''] ?? 0;
+    final allocated = allocation.values.fold(0, (sum, m) => sum + m);
+    final total = (allocated + untagged).clamp(15, FocusGoalPlan.maxMinutes);
+    final exact = untagged == 0 && allocated == total;
+    await ref
+        .read(focusGoalPlannerProvider.notifier)
+        .save(
+          FocusGoalPlan(
+            scope: FocusGoalScope.day,
+            date: ref.read(focusCalendarDateProvider),
+            totalMinutes: total,
+            subjectMinutes: exact ? allocation : const {},
+          ),
+        );
+    state = state.copyWith(savedPlans: {...state.savedPlans, entryId});
+    await say(
+      const AssistantReply([
+        Say(Copy('Saved. Your goal ring now shows this plan.')),
+      ]),
+    );
+  }
+
+  /// Saves the exam date the user picked, then counts down to it, or sets
+  /// the reminders the user asked for before Pip knew the date.
+  Future<void> setExamDate(DateTime date) async {
+    await ref.read(assistantMemoryProvider.notifier).setExamDate(date);
+    _syncReminders();
+    await run(
+      AssistantAction(_pendingExamReminder ? Act.examReminder : Act.examDate),
+    );
+  }
+
+  /// Sets [request] if it has a day still ahead, or asks for one.
+  Future<void> _setReminder(ReminderRequest request, int generation) async {
+    final at = request.at;
+    if (at == null || at.isBefore(DateTime.now())) {
+      _pendingReminder = request;
+      return say(
+        brain.reminderNeedsDate(request.title, passed: at != null),
+        generation: generation,
+      );
+    }
+    _pendingReminder = null;
+    final title = request.title.isEmpty
+        ? AppStrings(_locale()).text('Study reminder')
+        : request.title;
+    final reminder = await ref
+        .read(assistantMemoryProvider.notifier)
+        .addReminder(title: title, at: at, exam: request.exam);
+    final allowed = await _allowNotifications();
+    _syncReminders();
+    if (generation != _generation) return;
+    await say(
+      brain.reminderSet(
+        reminder,
+        notifications: allowed,
+        hasTime: request.hasTime,
+      ),
+      generation: generation,
+    );
+  }
+
+  /// The day the user picked for the reminder Pip asked about.
+  Future<void> setReminderDate(DateTime date) {
+    final pending =
+        _pendingReminder ?? const ReminderRequest(title: '', exam: false);
+    final (hour, minute) = pending.time ?? (18, 0);
+    return _setReminder(
+      ReminderRequest(
+        title: pending.title,
+        exam: pending.exam,
+        at: DateTime(date.year, date.month, date.day, hour, minute),
+        time: pending.time,
+      ),
+      ++_generation,
+    );
+  }
+
+  StudyReminder? _matchReminder(String? title, ReminderRequest request) {
+    final asked = AssistantBrain.normalize(title ?? '');
+    if (asked.isEmpty || request.invalidDate) return null;
+    final words = asked.split(' ');
+    final exact = <StudyReminder>[];
+    final partial = <StudyReminder>[];
+    for (final reminder in ref.read(assistantMemoryProvider).reminders) {
+      final date = request.at;
+      if (date != null && !DateUtils.isSameDay(date, reminder.at)) continue;
+      final time = request.time;
+      if (time != null && time != (reminder.at.hour, reminder.at.minute)) {
+        continue;
+      }
+      final name = AssistantBrain.normalize(reminder.title);
+      if (name == asked) {
+        exact.add(reminder);
+      } else if (words.every(name.split(' ').contains)) {
+        partial.add(reminder);
+      }
+    }
+    final matches = exact.isEmpty ? partial : exact;
+    return matches.length == 1 ? matches.single : null;
+  }
+
+  /// Removes a reminder from the reminders card.
+  Future<void> deleteReminder(int id) async {
+    await ref.read(assistantMemoryProvider.notifier).removeReminder(id);
+    _syncReminders();
+  }
+
+  /// Saves [timetable] from the card in entry [entryId], and its daily
+  /// reminder if the user wants one.
+  Future<void> saveTimetable(int entryId, Timetable timetable) async {
+    await ref.read(assistantMemoryProvider.notifier).setTimetable(timetable);
+    final allowed = timetable.remind && await _allowNotifications();
+    _syncReminders();
+    state = state.copyWith(savedPlans: {...state.savedPlans, entryId});
+    final start = Clock(timetable.effectiveStart);
+    await say(
+      AssistantReply(
+        [
+          Say(
+            !timetable.remind
+                ? const Copy('Saved. Ask me any time to change it.')
+                : allowed
+                ? Copy('Saved. I’ll remind you just before {0} each day.', [
+                    start,
+                  ])
+                : Copy(
+                    'Saved. Notifications are off for Focus Pulse, so I’ll remind you on Home at {0} instead.',
+                    [start],
+                  ),
+          ),
+        ],
+        suggestions: [
+          Suggestion(
+            const Copy('Use it as today’s focus plan'),
+            Icons.playlist_add_check_rounded,
+            AssistantAction(Act.timetable, arg: 'today'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Turns [timetable] into today's focus plan: a custom plan with its block
+  /// length on the timer, and today's goal split by its subjects.
+  Future<void> useTimetableToday(Timetable timetable) async {
+    final strings = AppStrings(_locale());
+    final total = timetable.totalMinutes.clamp(15, FocusGoalPlan.maxMinutes);
+    await ref
+        .read(planLibraryProvider.notifier)
+        .save(
+          CustomPlan(
+            id: timetablePlanId,
+            name: strings.text('Pip’s timetable'),
+            goalMinutes: total,
+            focusMinutes: timetable.blockMinutes,
+          ),
+        );
+    final timer = ref.read(timerProvider.notifier);
+    final running = ref.read(timerProvider).running;
+    if (!running) {
+      final index = ref
+          .read(presetsProvider)
+          .indexWhere((preset) => preset.key == timetablePlanId);
+      if (index >= 0) await timer.setPreset(index);
+      final first = timetable.slots.firstOrNull?.subjectId ?? '';
+      if (first.isNotEmpty) timer.setSubject(first);
+    }
+    final tagged = {
+      for (final MapEntry(key: id, value: minutes)
+          in timetable.subjectMinutes.entries)
+        if (id.isNotEmpty) id: minutes,
+    };
+    final exact = tagged.values.fold(0, (a, b) => a + b) == total;
+    await ref
+        .read(focusGoalPlannerProvider.notifier)
+        .save(
+          FocusGoalPlan(
+            scope: FocusGoalScope.day,
+            date: ref.read(focusCalendarDateProvider),
+            totalMinutes: total,
+            subjectMinutes: exact ? tagged : const {},
+          ),
+        );
+    await say(
+      AssistantReply(
+        [
+          Say(
+            Copy(
+              'Done. Today’s focus plan follows your timetable: {0} in {1} blocks, and your goal ring shows each subject.',
+              [Minutes(total), Minutes(timetable.blockMinutes)],
+            ),
+          ),
+        ],
+        suggestions: const [
+          Suggestion(
+            Copy('Start a block'),
+            Icons.play_arrow_rounded,
+            AssistantAction(Act.focusNow),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// The plan library id of the plan made from Pip's timetable.
+  static const timetablePlanId = 'pip-timetable';
+
+  Future<bool> _allowNotifications() =>
+      ref.read(pipNotificationAccessProvider).request();
+
+  /// Hands the reminders to the phone without holding up the reply.
+  void _syncReminders() =>
+      unawaited(PipNudges.sync(ref.read, AppStrings(_locale())));
+
+  void clearGoTo() => state = state.copyWith(clearGoTo: true);
+
+  void clear() {
+    _generation++;
+    _offlineContext = null;
+    state = const ChatState();
+  }
+
+  void _startTimer(String? subjectId) {
+    final timer = ref.read(timerProvider.notifier);
+    if (ref.read(timerProvider).phase.isBreak) timer.skip();
+    if (subjectId != null) timer.setSubject(subjectId);
+    timer.start();
+  }
+
+  Future<void> _saveGoal(int minutes) => ref
+      .read(focusGoalPlannerProvider.notifier)
+      .save(
+        FocusGoalPlan(
+          scope: FocusGoalScope.day,
+          date: ref.read(focusCalendarDateProvider),
+          totalMinutes: minutes.clamp(15, FocusGoalPlan.maxMinutes),
+          subjectMinutes: const {},
+        ),
+      );
+
+  void _add(ChatEntry entry) {
+    state = state.copyWith(
+      entries: [...state.entries, entry],
+      lastActive: DateTime.now(),
+      status: entry.fromPip ? ChatStatus.idle : state.status,
+    );
+  }
+
+  int _typingMs(Say item) {
+    if (fast) return 90;
+    if (item.card != null) return 650;
+    final length = item.copy?.key.length ?? 24;
+    return (300 + length * 6).clamp(380, 900);
+  }
+
+  /// How long a new line takes to write itself in on screen.
+  static int _writeInMs(Say item) {
+    final copy = item.copy;
+    if (copy == null) return 0;
+    return (copy.key.length * 14).clamp(260, 1500);
+  }
+
+  Future<void> _pause(int milliseconds) =>
+      Future<void>.delayed(Duration(milliseconds: milliseconds));
+}
+
+final chatProvider = NotifierProvider<ChatController, ChatState>(
+  ChatController.new,
+);
