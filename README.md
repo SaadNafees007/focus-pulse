@@ -62,3 +62,11 @@ flutter run --dart-define=PLACES_API_KEY=YOUR_PLACES_API_KEY
 flutter analyze
 flutter test
 ```
+
+---
+
+## Author & Ownership
+
+**Saad Nafees** ([@SaadNafees007](https://github.com/SaadNafees007)) — Sole Creator, Owner, and Maintainer of **Focus Pulse**.
+
+All rights reserved.
